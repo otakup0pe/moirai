@@ -1,0 +1,116 @@
+#!/usr/bin/env python3
+
+import errno
+import fcntl
+import os
+import pty
+import select
+import signal
+import struct
+import sys
+import termios
+import time
+
+PROMPT = b"\x1b[0m > "
+STATUS_MARKER = b"Preset:"
+TELEMETRY_MARKER = b"No LLM requests recorded yet."
+BANNER_MARKER = b"The Erlang/OTP agent stack"
+TIMEOUT_SECONDS = 120
+
+
+def send_keys(master_fd, keys):
+    for key in keys:
+        os.write(master_fd, key)
+
+
+def read_pty(master_fd):
+    try:
+        return os.read(master_fd, 4096)
+    except OSError as error:
+        if error.errno == errno.EIO:
+            return b""
+        raise
+
+
+def terminate(pid):
+    os.kill(pid, signal.SIGTERM)
+    os.waitpid(pid, 0)
+
+
+def main(command):
+    if not command:
+        print("usage: pty-smoke COMMAND [ARG ...]", file=sys.stderr)
+        return 2
+
+    pid, master_fd = pty.fork()
+    if pid == 0:
+        os.execvp(command[0], command)
+
+    fcntl.ioctl(
+        master_fd,
+        termios.TIOCSWINSZ,
+        struct.pack("HHHH", 24, 80, 0, 0),
+    )
+
+    output = bytearray()
+    state = "await_prompt"
+    deadline = time.monotonic() + TIMEOUT_SECONDS
+    process_status = None
+
+    while process_status is None:
+        now = time.monotonic()
+        if now >= deadline:
+            terminate(pid)
+            print("\nPTY smoke timed out.", file=sys.stderr)
+            return 124
+
+        readable, _, _ = select.select(
+            [master_fd], [], [], min(0.25, deadline - now)
+        )
+        if readable:
+            chunk = read_pty(master_fd)
+            if chunk:
+                output.extend(chunk)
+                sys.stdout.buffer.write(chunk)
+                sys.stdout.buffer.flush()
+
+                if state == "await_prompt" and PROMPT in output:
+                    send_keys(master_fd, [b"status", b"\r"])
+                    state = "await_status"
+                elif state == "await_status" and STATUS_MARKER in output:
+                    send_keys(master_fd, [b"telemetry", b"\r"])
+                    state = "await_telemetry"
+                elif state == "await_telemetry" and TELEMETRY_MARKER in output:
+                    send_keys(
+                        master_fd,
+                        [b"exitx", b"\x1b[D", b"\x1b[3~", b"\r"],
+                    )
+                    state = "exit_sent"
+
+        waited_pid, raw_status = os.waitpid(pid, os.WNOHANG)
+        if waited_pid == pid:
+            process_status = os.waitstatus_to_exitcode(raw_status)
+
+    os.close(master_fd)
+
+    if BANNER_MARKER not in output:
+        print("\nPTY smoke did not observe the Moirai banner.", file=sys.stderr)
+        return 1
+    if state != "exit_sent":
+        print(
+            f"\nPTY smoke stopped before completing input handshake: {state}.",
+            file=sys.stderr,
+        )
+        return 1
+    if process_status != 0:
+        print(
+            f"\nPTY smoke child exited with status {process_status}.",
+            file=sys.stderr,
+        )
+        return process_status
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

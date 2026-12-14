@@ -8,10 +8,27 @@ SERVICES="test"
 CHECKOUTS_DIR="${1:-_checkouts}"
 VOLUMES=""
 
+if [ "${LOCAL_PROVIDER_SEAM:-0}" = "1" ]; then
+    printf "resolve-checkouts: using sibling provider seam\n" >&2
+    for name in lachesis erl_anthropic erl_openrouter klotho; do
+        real_path="$(readlink -f "../otakup0pe-${name}" 2>/dev/null)" || true
+        if [ -z "$real_path" ] || [ ! -d "$real_path" ]; then
+            printf "ERROR: sibling %s checkout not found\n" "$name" >&2
+            exit 1
+        fi
+        VOLUMES="${VOLUMES}      - ${real_path}:/app/${CHECKOUTS_DIR}/${name}:ro\n"
+    done
+fi
+
 for entry in "$CHECKOUTS_DIR"/*; do
     [ -L "$entry" ] || continue
-    real_path="$(readlink -f "$entry" 2>/dev/null)" || true
     name="$(basename "$entry")"
+    if [ "${LOCAL_PROVIDER_SEAM:-0}" = "1" ]; then
+        case "$name" in
+            erl_llm|lachesis|erl_anthropic|erl_openrouter|klotho) continue ;;
+        esac
+    fi
+    real_path="$(readlink -f "$entry" 2>/dev/null)" || true
     if [ -z "$real_path" ] || [ ! -d "$real_path" ]; then
         printf "WARNING: skipping broken symlink %s\n" "$entry" >&2
         continue

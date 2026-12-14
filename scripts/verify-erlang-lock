@@ -111,18 +111,20 @@ if [ -z "$git_deps" ]; then
     exit 0
 fi
 
+after=$(lock_refs)
+
 missing=""
 for dep in $git_deps; do
     if [ -n "$target" ] && [ "$dep" != "$target" ]; then
         continue
     fi
-    if ! grep -q "<<\"${dep}\">>" rebar.lock; then
+    if ! printf '%s\n' "$after" | awk -v dep="$dep" '$1 == dep && length($2) == 40 { found = 1 } END { exit !found }'; then
         missing="${missing} ${dep}"
     fi
 done
 
 if [ -n "$missing" ]; then
-    echo "ERROR: git deps missing from rebar.lock:${missing}" >&2
+    echo "ERROR: git deps missing a full commit ref in rebar.lock:${missing}" >&2
     echo "Hint: run the dep-bump make target with DEP=<name> to populate," >&2
     echo "      then re-verify." >&2
     exit 1
@@ -141,8 +143,6 @@ short() {
 ref_of() {
     printf '%s\n' "$2" | awk -v d="$1" '$1 == d { print $2; exit }'
 }
-
-after=$(lock_refs)
 
 # No baseline: report the refs anyway. They are useful on their own, and
 # printing them means the ref extraction is exercised on every run rather
