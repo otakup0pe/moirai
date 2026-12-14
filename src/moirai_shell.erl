@@ -183,9 +183,7 @@ format_preset(#{
 active_marker(Name, Name) -> "* ";
 active_marker(_Name, _Active) -> "  ".
 
-%% Each preset's generation options are rendered as the dotted path the
-%% provider API uses, so the listing shows what actually goes on the
-%% wire rather than an Erlang term.
+%% Use dotted option names to match the request fields.
 format_options(Options) when map_size(Options) =:= 0 ->
     "no generation options";
 format_options(Options) ->

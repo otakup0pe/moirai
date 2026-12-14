@@ -5,7 +5,7 @@
 -export([echo_tool/0, list_directory_tool/1, read_file_tool/1,
          llm_telemetry_tool/0]).
 
-%% @doc Synthetic echo tool for Phase 1 demos.
+%% @doc Echo text for deterministic tool-call examples.
 echo_tool() ->
     #klotho_tool{
         name = <<"echo_input">>,
@@ -125,10 +125,6 @@ read_file_handler(SandboxRoot, #{<<"path">> := RelPath}) ->
         end);
 read_file_handler(_SandboxRoot, _Args) ->
     {error, {missing_required_field, <<"path">>}}.
-
-%%--------------------------------------------------------------------
-%% Internal
-%%--------------------------------------------------------------------
 
 with_visible_path(SandboxRoot, RelPath, Fun) ->
     case resolve_sandboxed_path(SandboxRoot, RelPath) of

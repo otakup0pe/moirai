@@ -14,10 +14,7 @@
 -endif.
 
 -type provider() :: openrouter | anthropic.
-%% `options' names every generation axis moirai knows how to send. It is
-%% deliberately closed: adding a preset that sends a new axis must update
-%% this type, which is the same "state the contract" discipline the preset
-%% consistency test enforces for sampling.
+%% Keep generation options closed so a new preset makes its provider contract explicit.
 -type preset_options() :: #{
     temperature => float(),
     output_config => map()
@@ -190,19 +187,8 @@ status() ->
         agent_started => is_pid(maps:get(agent, State))
     }.
 
-%% The preset list is the lesson. Sampling parameters are per-provider,
-%% and that asymmetry is the point of the demo rather than an
-%% inconvenience: the Anthropic Messages API removed
-%% temperature/top_p/top_k and rejects any of them, so the adapter
-%% refuses them instead of dropping the request's stated intent.
-%% OpenRouter still honours temperature, so only that route asks for
-%% determinism; Anthropic's nearest equivalent is a different axis,
-%% output_config.effort. Order is meaningful: the first preset for a
-%% provider is what MOIRAI_PROVIDER resolves to.
-%% underspecs cannot be satisfied here: the body is literal maps, so the
-%% success typing carries exact binary widths (<<_:64,_:_*8>>) that no
-%% readable spec using binary() can match. The spec is kept for readers;
-%% dialyzer still checks every CALLER against the inferred, tighter type.
+%% The first preset for each provider is the MOIRAI_PROVIDER default.
+%% Dialyzer infers literal binary widths that the public spec abstracts over.
 -dialyzer({no_underspecs, presets/0}).
 -spec presets() -> [preset(), ...].
 presets() ->
@@ -453,9 +439,7 @@ discover_endpoint(Parent, Label, Url, Filter) ->
         auth => none,
         client_info => #{name => <<"moirai">>, version => version()}
     },
-    %% Supervised, never started here: an MCP client traps exits and
-    %% would terminate along with this short-lived worker, leaving the
-    %% shell holding a dead pid.
+    %% The client must outlive this discovery worker.
     case moirai_mcp_sup:start_client(Config) of
         {ok, Pid} ->
             discover_tools(Parent, Label, Filter, Pid);
@@ -605,9 +589,7 @@ teardown_shell() ->
         undefined -> ok;
         Agent -> safe_stop(Agent)
     end,
-    %% The clients outlive discovery under moirai_mcp_sup, so the shell
-    %% releases the ones it opened; they are temporary children, and a
-    %% normal stop simply drops them from the supervisor.
+    %% Discovery clients are supervised, so the shell owns their teardown.
     lists:foreach(fun safe_stop_client/1, maps:get(clients, State)),
     lists:foreach(fun(Pid) -> exit(Pid, shutdown) end,
         maps:get(workers, State)),
@@ -685,11 +667,7 @@ build_config(Profile, Tools, Telemetry, SystemPrompt, FirstPrompt) ->
         llm => #{
             orchestrator => lachesis,
             model => Model,
-            %% Generation options ride in llm.opts because that is the
-            %% map klotho forwards verbatim to lachesis and the
-            %% provider adapter reads. Klotho lifts only `temperature'
-            %% and `operation' from the top level of llm, so anything
-            %% else parked there never reaches the API.
+            %% Klotho forwards provider-specific generation options through llm.opts.
             opts => Options#{
                 timeout => ?LLM_TIMEOUT_MS,
                 provider => ProviderRoute
@@ -743,9 +721,6 @@ log_event({error, _Reason}) ->
 log_event(max_steps_exceeded) ->
     ok.
 
-%% MOIRAI_PRESET names a preset outright. Without it, MOIRAI_PROVIDER
-%% selects the first preset carrying that provider, so the older
-%% provider-shaped configuration still resolves to a complete route.
 default_preset() ->
     case env("MOIRAI_PRESET", undefined) of
         undefined -> default_provider_preset();
@@ -755,9 +730,7 @@ default_preset() ->
 default_provider_preset() ->
     preset_for_provider(env("MOIRAI_PROVIDER", "openrouter")).
 
-%% An empty environment variable means unset. Compose's `${VAR:-}` idiom
-%% sets a variable to the empty string rather than omitting it, so
-%% treating "" as a value turns an absent override into a hard error.
+%% Compose passes absent overrides as empty strings.
 env(Name, Default) ->
     case os:getenv(Name) of
         false -> Default;
@@ -792,9 +765,6 @@ resolved_model(#{provider := Provider, model := Model}) ->
     {Resolved, _Source} = resolve_model(Provider, Model),
     Resolved.
 
-%% Model ids rot faster than anything else in the table, so the
-%% environment still overrides the preset's choice per provider. The
-%% override is reported by status/0 rather than applied silently.
 resolve_model(Provider, PresetModel) ->
     Env = provider_model_env(Provider),
     case env(Env, undefined) of
@@ -805,10 +775,6 @@ resolve_model(Provider, PresetModel) ->
 provider_model_env(openrouter) -> "MOIRAI_OPENROUTER_MODEL";
 provider_model_env(anthropic) -> "MOIRAI_ANTHROPIC_MODEL".
 
-%% Test-only: production resolves a model from the selected preset via
-%% resolve_model/2, never from a per-provider default. Defined inside the
-%% TEST guard with its export so the default profile does not carry a
-%% function nothing calls.
 -ifdef(TEST).
 default_model(Provider) ->
     {Model, _Source} =

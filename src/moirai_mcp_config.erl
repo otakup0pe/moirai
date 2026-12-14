@@ -1,15 +1,10 @@
 -module(moirai_mcp_config).
 
-%% @doc Guardrail module for gitmcp.io access.
-%%
-%% Hardcodes the set of GitHub repos that moirai is allowed to
-%% query through gitmcp.io. Prevents the demo agent from reaching
-%% arbitrary repositories.
+%% @doc Repository scope for the demo's gitmcp.io tools.
 
 -export([allowed_repos/0, gitmcp_url/1, validate_repo/1]).
 
-%% These public contracts intentionally abstract over fixed literal
-%% return shapes.
+%% Public specs abstract over the literal return values.
 -dialyzer({no_underspecs, [allowed_repos/0, gitmcp_url/1]}).
 
 %% @doc Return the list of allowed GitHub repos for gitmcp.io access.
