@@ -2,9 +2,10 @@
 
 -include_lib("klotho/include/klotho.hrl").
 
--export([echo_tool/0, list_directory_tool/1, read_file_tool/1]).
+-export([echo_tool/0, list_directory_tool/1, read_file_tool/1,
+         llm_telemetry_tool/0]).
 
-%% @doc Synthetic echo tool for Phase 1 demos.
+%% @doc Echo text for deterministic tool-call examples.
 echo_tool() ->
     #klotho_tool{
         name = <<"echo_input">>,
@@ -74,6 +75,19 @@ list_directory_handler(SandboxRoot, #{<<"path">> := RelPath}) ->
 list_directory_handler(_SandboxRoot, _Args) ->
     {error, {missing_required_field, <<"path">>}}.
 
+llm_telemetry_tool() ->
+    #klotho_tool{
+        name = <<"llm_telemetry">>,
+        description = <<"Show recent LLM request results, latency, attempts, "
+                        "errors, and token counts for this Moirai instance.">>,
+        input_schema = #{
+            <<"type">> => <<"object">>,
+            <<"properties">> => #{},
+            <<"additionalProperties">> => false
+        },
+        handler = fun(#{}) -> {ok, moirai_telemetry:format_recent()} end
+    }.
+
 %% @doc Read a file within the sandbox root.
 read_file_tool(SandboxRoot) ->
     #klotho_tool{
@@ -111,10 +125,6 @@ read_file_handler(SandboxRoot, #{<<"path">> := RelPath}) ->
         end);
 read_file_handler(_SandboxRoot, _Args) ->
     {error, {missing_required_field, <<"path">>}}.
-
-%%--------------------------------------------------------------------
-%% Internal
-%%--------------------------------------------------------------------
 
 with_visible_path(SandboxRoot, RelPath, Fun) ->
     case resolve_sandboxed_path(SandboxRoot, RelPath) of

@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Route OpenRouter and native Anthropic through Lachesis and `erl_llm`.
+  Klotho runs the same tool loop on either route.
+- Pin the provider-neutral stack to public releases and run the full test
+  suite in Docker against `rebar.lock` in CI.
+
 ### Added
 
 - **Moirai agent application** -- `moirai` assembles erl_openrouter,
@@ -25,6 +32,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   key.
 - **One-shot API** -- `moirai:run/1` runs a Klotho agent against the
   local project tools and returns its result record.
+- **Provider presets** -- `moirai:presets/0` is an ordered table
+  bundling a provider, a model, and the generation options that
+  provider accepts, so the listing shows that `temperature` exists on
+  exactly one route and that Anthropic's `output_config.effort` is a
+  different axis. `MOIRAI_PRESET` selects one, `MOIRAI_PROVIDER` falls
+  back to the first preset for that provider, and the shell's `preset`
+  command lists and switches them.
 - **Dependency hygiene** -- Checkout-aware Docker mounts and
   `scripts/purge-zombie-deps` prevent stale compiled dependencies from
   shadowing the active lock or checkout.

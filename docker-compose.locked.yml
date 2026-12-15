@@ -1,0 +1,12 @@
+---
+services:
+  test:
+    volumes:
+      - checkouts_user:/app/_checkouts:ro
+    environment:
+      OPENROUTER_API_KEY: ""
+      ANTHROPIC_API_KEY: ""
+      MOIRAI_PRESET: ""
+      MOIRAI_PROVIDER: ""
+      MOIRAI_OPENROUTER_MODEL: ""
+      MOIRAI_ANTHROPIC_MODEL: ""

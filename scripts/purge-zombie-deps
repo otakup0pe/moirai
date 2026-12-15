@@ -14,7 +14,13 @@ CHECKOUTS_DIR="${2:-_checkouts}"
 
 is_live_checkout() {
     dep="$1"
-    [ -d "$CHECKOUTS_DIR/$dep" ] || [ -f "$CHECKOUTS_DIR/.$dep.symlink" ]
+    checkout_dir="$CHECKOUTS_DIR/$dep"
+    # Docker can leave an empty directory behind when a checkout mount is removed.
+    [ -f "$checkout_dir/rebar.config" ] ||
+        [ -d "$checkout_dir/src" ] ||
+        [ -d "$checkout_dir/ebin" ] ||
+        [ -d "$checkout_dir/apps" ] ||
+        [ -f "$CHECKOUTS_DIR/.$dep.symlink" ]
 }
 
 purged=0
@@ -34,6 +40,7 @@ for profile_dir in "$BUILD_ROOT"/*; do
     for checkout in "$CHECKOUTS_DIR"/*; do
         [ -d "$checkout" ] || continue
         dep="$(basename "$checkout")"
+        is_live_checkout "$dep" || continue
         built_lib="$profile_dir/lib/$dep"
         if [ -d "$built_lib" ]; then
             printf "purge-zombie-deps: removing %s (shadowed by %s)\n" "$built_lib" "$checkout" >&2

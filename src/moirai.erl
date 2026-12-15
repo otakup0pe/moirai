@@ -3,14 +3,40 @@
 -include_lib("klotho/include/klotho.hrl").
 
 -export([shell/0, spawn_shell/0, run/1, chat/1, tools/0, status/0,
-         reset/0, summarize/0, banner/0, version/0]).
+         presets/0, preset/1, preset_spec/1, reset/0, retry_resources/0,
+         summarize/0, banner/0, version/0]).
 
 -ifdef(TEST).
--export([build_config/5, safe_stop/1, namespace_gitmcp_tools/2]).
+-export([build_config/5, preflight/2, safe_stop/1, safe_stop_client/1,
+         namespace_gitmcp_tools/2, default_model/1, resource_prompt/2,
+         discover_endpoint/4, start_failed_resource_discovery/2,
+         install_test_state/1, clear_test_state/0]).
 -endif.
 
+-type provider() :: openrouter | anthropic.
+%% Keep generation options closed so a new preset makes its provider contract explicit.
+-type preset_options() :: #{
+    temperature => float(),
+    output_config => map()
+}.
+-type preset() :: #{
+    name := binary(),
+    provider := provider(),
+    model := binary(),
+    options := preset_options(),
+    note := binary()
+}.
+-type model_source() :: preset | {environment, binary()}.
+-type preset_error() :: {unknown_preset, binary() | {provider, binary()}}.
+
+-export_type([provider/0, preset/0, preset_options/0, model_source/0,
+              preset_error/0]).
+
 -define(STATE_KEY, {?MODULE, shell_state}).
--define(MODEL, <<"google/gemma-4-26b-a4b-it">>).
+-define(OPENROUTER_MODEL, <<"google/gemma-4-26b-a4b-it">>).
+-define(ANTHROPIC_MODEL, <<"claude-sonnet-5-5">>).
+-define(ANTHROPIC_FAST_MODEL, <<"claude-haiku-5-5">>).
+-define(MAX_TOKENS, 4096).
 -define(MAX_STEPS, 10).
 -define(MAX_WALL_CLOCK_MS, 120000).
 -define(LLM_TIMEOUT_MS, 60000).
@@ -21,22 +47,36 @@
     "steps. Do not call tools.">>).
 
 -define(BASE_PROMPT, <<"You are Moirai, an Erlang/OTP agent application "
-    "assembled from erl_openrouter, erl_mcp, klotho, and magicbeam. "
+    "assembled from erl_llm, lachesis, erl_openrouter, erl_anthropic, "
+    "erl_mcp, klotho, and magicbeam. "
     "You can inspect the real Moirai source checkout with list_directory "
     "and read_file, and search the public Erlang agent-stack repositories "
-    "with MCP tools as they become available. Use tools before making claims "
-    "about the project. Be concise.">>).
+    "with MCP tools as they become available. Use llm_telemetry to inspect "
+    "recent LLM requests. Use tools before making claims about the project. "
+    "Be concise.">>).
 
 -spec spawn_shell() -> pid().
 spawn_shell() ->
     spawn(fun shell/0).
 
--spec shell() -> terminated.
+-spec shell() -> terminated | {error, preset_error()}.
 shell() ->
+    case new_shell_state() of
+        {error, {unknown_preset, Name}} = Error ->
+            io:format(
+                standard_error,
+                "Unknown preset ~tp. Available presets: ~ts~n",
+                [Name, preset_names()]),
+            Error;
+        {ok, State} ->
+            run_shell(State)
+    end.
+
+run_shell(State) ->
     PreviousAnsi = application:get_env(magicbeam, shellbeam_ansi),
     ok = application:set_env(magicbeam, shellbeam_ansi, true),
     try
-        put(?STATE_KEY, new_shell_state()),
+        put(?STATE_KEY, State),
         start_resource_discovery(),
         try
             shellbeam:start_shell(
@@ -52,17 +92,38 @@ shell() ->
 
 -spec run(map()) -> {ok, #klotho_result{}} | {error, term()}.
 run(Opts) when is_map(Opts) ->
-    Model = maps:get(model, Opts, ?MODEL),
-    Verbose = maps:get(verbose, Opts, false),
-    Root = maps:get(project_root, Opts, project_root()),
-    Tools = local_tools(Root),
-    Prompt = to_binary(maps:get(prompt, Opts)),
-    Config = build_config(Model, Tools, Verbose, ?BASE_PROMPT, Prompt),
-    {ok, Pid} = klotho_agent:start_link(Config),
-    unlink(Pid),
-    Result = klotho_agent:run(Pid, ?MAX_WALL_CLOCK_MS + 5000),
-    safe_stop(Pid),
-    Result.
+    case requested_preset(Opts) of
+        {error, _} = Error ->
+            Error;
+        {ok, Spec} ->
+            run_preset(Spec, Opts)
+    end.
+
+requested_preset(Opts) ->
+    case maps:find(preset, Opts) of
+        error -> default_preset();
+        {ok, Name} -> preset_spec(Name)
+    end.
+
+run_preset(Spec, Opts) ->
+    Model = maps:get(model, Opts, resolved_model(Spec)),
+    case preflight(Spec, Model) of
+        {error, _} = Error ->
+            Error;
+        {ok, Profile} ->
+            Verbose = maps:get(verbose, Opts, false),
+            Telemetry = maps:get(telemetry, Opts, Verbose),
+            Root = maps:get(project_root, Opts, project_root()),
+            Tools = maps:get(tools, Opts, local_tools(Root)),
+            Prompt = to_binary(maps:get(prompt, Opts)),
+            Config = build_config(
+                Profile, Tools, Telemetry, ?BASE_PROMPT, Prompt),
+            {ok, Pid} = klotho_agent:start_link(Config),
+            unlink(Pid),
+            Result = klotho_agent:run(Pid, ?MAX_WALL_CLOCK_MS + 5000),
+            safe_stop(Pid),
+            Result
+    end.
 
 -spec chat(binary() | string()) ->
     {ok, #klotho_result{}} | {error, term()}.
@@ -71,15 +132,22 @@ chat(Message0) ->
     Message = to_binary(Message0),
     case maps:get(agent, State0) of
         undefined ->
-            Config = build_config(
-                maps:get(model, State0),
-                maps:get(tools, State0),
-                true,
-                maps:get(system_prompt, State0),
-                Message),
-            {ok, Pid} = klotho_agent:start_link(Config),
-            put(?STATE_KEY, State0#{agent => Pid}),
-            klotho_agent:run(Pid, ?MAX_WALL_CLOCK_MS + 5000);
+            Spec = maps:get(preset, State0),
+            Model = maps:get(model, State0),
+            case preflight(Spec, Model) of
+                {error, _} = Error ->
+                    Error;
+                {ok, Profile} ->
+                    Config = build_config(
+                        Profile,
+                        maps:get(tools, State0),
+                        true,
+                        maps:get(system_prompt, State0),
+                        Message),
+                    {ok, Pid} = klotho_agent:start_link(Config),
+                    put(?STATE_KEY, State0#{agent => Pid}),
+                    klotho_agent:run(Pid, ?MAX_WALL_CLOCK_MS + 5000)
+            end;
         Pid ->
             klotho_agent:resume(Pid, Message)
     end.
@@ -90,7 +158,12 @@ tools() ->
     [Name || #klotho_tool{name = Name} <- maps:get(tools, State)].
 
 -spec status() -> #{
+    preset := binary(),
+    provider := provider(),
+    provider_route := provider(),
     model := binary(),
+    model_source := model_source(),
+    options := #{atom() => term()},
     tools := [binary()],
     discovery_pending := non_neg_integer(),
     discovery_errors := [{binary(), term()}],
@@ -98,14 +171,87 @@ tools() ->
 }.
 status() ->
     State = refresh_state(),
+    #{name := Name, provider := Provider, options := Options} =
+        maps:get(preset, State),
     #{
+        preset => Name,
+        provider => Provider,
+        provider_route => maps:get(provider_route, State),
         model => maps:get(model, State),
-        tools => [Name || #klotho_tool{name = Name} <-
+        model_source => maps:get(model_source, State),
+        options => Options,
+        tools => [ToolName || #klotho_tool{name = ToolName} <-
             maps:get(tools, State)],
         discovery_pending => maps:get(discovery_pending, State),
         discovery_errors => lists:reverse(maps:get(discovery_errors, State)),
         agent_started => is_pid(maps:get(agent, State))
     }.
+
+%% The first preset for each provider is the MOIRAI_PROVIDER default.
+%% Dialyzer infers literal binary widths that the public spec abstracts over.
+-dialyzer({no_underspecs, presets/0}).
+-spec presets() -> [preset(), ...].
+presets() ->
+    [
+        #{
+            name => <<"openrouter-deterministic">>,
+            provider => openrouter,
+            model => ?OPENROUTER_MODEL,
+            options => #{temperature => 0.0},
+            note => <<"OpenRouter honours temperature; 0.0 asks for the "
+                      "most repeatable sampling this route offers.">>
+        },
+        #{
+            name => <<"anthropic-default">>,
+            provider => anthropic,
+            model => ?ANTHROPIC_MODEL,
+            options => #{},
+            note => <<"The Messages API rejects temperature, top_p and "
+                      "top_k, so this route sends no sampling options "
+                      "at all.">>
+        },
+        #{
+            name => <<"anthropic-fast">>,
+            provider => anthropic,
+            model => ?ANTHROPIC_FAST_MODEL,
+            options => #{},
+            note => <<"Same refusal to send sampling options, on the "
+                      "smaller model: the cheap route for tool loops.">>
+        },
+        #{
+            name => <<"anthropic-effort-high">>,
+            provider => anthropic,
+            model => ?ANTHROPIC_MODEL,
+            options => #{output_config => #{<<"effort">> => <<"high">>}},
+            note => <<"Anthropic's replacement axis for the sampling "
+                      "knobs it removed: output_config.effort, one of "
+                      "low | medium | high.">>
+        }
+    ].
+
+-spec preset_spec(atom() | binary() | string()) ->
+    {ok, preset()} | {error, {unknown_preset, binary()}}.
+preset_spec(Name) when is_atom(Name) ->
+    find_preset(atom_to_binary(Name, utf8));
+preset_spec(Name) when is_binary(Name); is_list(Name) ->
+    find_preset(to_binary(Name)).
+
+-spec preset(atom() | binary() | string()) ->
+    ok | {error, conversation_active | {unknown_preset, binary()}}.
+preset(Value) ->
+    State = refresh_state(),
+    case maps:get(agent, State) of
+        undefined ->
+            case preset_spec(Value) of
+                {error, _} = Error ->
+                    Error;
+                {ok, Spec} ->
+                    put(?STATE_KEY, apply_preset(Spec, State)),
+                    ok
+            end;
+        Pid when is_pid(Pid) ->
+            {error, conversation_active}
+    end.
 
 -spec reset() -> ok.
 reset() ->
@@ -116,6 +262,37 @@ reset() ->
     end,
     put(?STATE_KEY, State#{agent => undefined}),
     ok.
+
+-spec retry_resources() ->
+    ok |
+    {error, conversation_active | resources_connecting |
+            no_failed_resources}.
+retry_resources() ->
+    State = refresh_state(),
+    case {
+        maps:get(agent, State),
+        maps:get(discovery_pending, State),
+        maps:get(discovery_errors, State)
+    } of
+        {Pid, _Pending, _Errors} when is_pid(Pid) ->
+            {error, conversation_active};
+        {undefined, Pending, _Errors} when Pending > 0 ->
+            {error, resources_connecting};
+        {undefined, 0, []} ->
+            {error, no_failed_resources};
+        {undefined, 0, Errors} ->
+            case start_failed_resource_discovery(self(), Errors) of
+                {[], 0} ->
+                    {error, no_failed_resources};
+                {Workers, Pending} ->
+                    put(?STATE_KEY, State#{
+                        workers => maps:get(workers, State) ++ Workers,
+                        discovery_pending => Pending,
+                        discovery_errors => []
+                    }),
+                    ok
+            end
+    end.
 
 -spec summarize() ->
     {ok, #klotho_result{}} | {error, no_conversation | term()}.
@@ -146,7 +323,7 @@ banner() ->
         "| | | | | | (_) | | | | (_| | |\n",
         "|_| |_| |_|\\___/|_|_|  \\__,_|_|\n",
         "\n",
-        "erl_openrouter x erl_mcp x klotho x magicbeam\n",
+        "erl_llm x lachesis x providers x erl_mcp x klotho x magicbeam\n",
         "The Erlang/OTP agent stack, talking about its own source.\n",
         "Weather and repository tools connect in the background.\n",
         "Type naturally; use help, tools, status, or reset.\n",
@@ -154,8 +331,15 @@ banner() ->
     ]).
 
 new_shell_state() ->
+    case default_preset() of
+        {error, _} = Error ->
+            Error;
+        {ok, Spec} ->
+            {ok, apply_preset(Spec, base_shell_state())}
+    end.
+
+base_shell_state() ->
     #{
-        model => ?MODEL,
         tools => local_tools(project_root()),
         clients => [],
         workers => [],
@@ -167,10 +351,31 @@ new_shell_state() ->
         system_prompt => ?BASE_PROMPT
     }.
 
+-ifdef(TEST).
+install_test_state(PresetName) ->
+    {ok, Spec} = preset_spec(PresetName),
+    put(?STATE_KEY, apply_preset(Spec, base_shell_state())),
+    ok.
+
+clear_test_state() ->
+    erase(?STATE_KEY),
+    ok.
+-endif.
+
+apply_preset(#{provider := Provider, model := PresetModel} = Spec, State) ->
+    {Model, Source} = resolve_model(Provider, PresetModel),
+    State#{
+        preset => Spec,
+        provider_route => Provider,
+        model => Model,
+        model_source => Source
+    }.
+
 local_tools(Root) ->
     [
         moirai_tools:list_directory_tool(Root),
-        moirai_tools:read_file_tool(Root)
+        moirai_tools:read_file_tool(Root),
+        moirai_tools:llm_telemetry_tool()
     ].
 
 project_root() ->
@@ -178,17 +383,33 @@ project_root() ->
 
 start_resource_discovery() ->
     Parent = self(),
-    Specs = resource_specs(),
-    Workers = [
+    {Workers, Pending} = start_resource_workers(
+        Parent, resource_specs(), true),
+    State = get(?STATE_KEY),
+    put(?STATE_KEY, State#{
+        workers => Workers,
+        discovery_pending => Pending
+    }).
+
+start_failed_resource_discovery(Parent, Errors) ->
+    Labels = maps:from_list([{Label, true} || {Label, _Reason} <- Errors]),
+    Specs = [
+        Spec || {Label, _Url, _Filter} = Spec <- resource_specs(),
+                maps:is_key(Label, Labels)
+    ],
+    start_resource_workers(Parent, Specs, maps:is_key(<<"geoip">>, Labels)).
+
+start_resource_workers(Parent, Specs, IncludeGeo) ->
+    EndpointWorkers = [
         spawn(fun() -> discover_endpoint(Parent, Label, Url, Filter) end)
         || {Label, Url, Filter} <- Specs
     ],
-    GeoWorker = spawn(fun() -> discover_location(Parent) end),
-    State = get(?STATE_KEY),
-    put(?STATE_KEY, State#{
-        workers => [GeoWorker | Workers],
-        discovery_pending => length(Workers) + 1
-    }).
+    GeoWorkers = case IncludeGeo of
+        true -> [spawn(fun() -> discover_location(Parent) end)];
+        false -> []
+    end,
+    Workers = GeoWorkers ++ EndpointWorkers,
+    {Workers, length(Workers)}.
 
 resource_specs() ->
     WeatherUrl = to_binary(os:getenv(
@@ -218,7 +439,8 @@ discover_endpoint(Parent, Label, Url, Filter) ->
         auth => none,
         client_info => #{name => <<"moirai">>, version => version()}
     },
-    case erl_mcp_client:start_link(Config) of
+    %% The client must outlive this discovery worker.
+    case moirai_mcp_sup:start_client(Config) of
         {ok, Pid} ->
             discover_tools(Parent, Label, Filter, Pid);
         {error, Reason} ->
@@ -232,16 +454,19 @@ discover_tools(Parent, Label, Filter, Pid) ->
             case klotho_mcp:tools_from_client(Pid, ?TOOL_TIMEOUT_MS) of
                 {ok, Tools} ->
                     Parent ! {?MODULE, resource,
-                        {endpoint, Label, Filter(Tools), Pid}};
+                        {endpoint, Label, Filter(Tools), Pid}},
+                    ok;
                 {error, Reason} ->
                     safe_stop_client(Pid),
                     Parent ! {?MODULE, resource,
-                        {endpoint_error, Label, Reason}}
+                        {endpoint_error, Label, Reason}},
+                    ok
             end;
         {error, Reason} ->
             safe_stop_client(Pid),
             Parent ! {?MODULE, resource,
-                {endpoint_error, Label, Reason}}
+                {endpoint_error, Label, Reason}},
+            ok
     end.
 
 state_for_chat() ->
@@ -251,8 +476,23 @@ state_for_chat() ->
             io:format("Waiting for ~B background resources...~n", [Pending]),
             Deadline = erlang:monotonic_time(millisecond)
                 + ?MCP_TIMEOUT_MS + ?TOOL_TIMEOUT_MS + 1000,
-            await_resource_discovery(Deadline);
+            warn_resource_degradation(await_resource_discovery(Deadline));
+        {undefined, 0} ->
+            warn_resource_degradation(State);
         _ ->
+            State
+    end.
+
+warn_resource_degradation(State) ->
+    case resource_labels(maps:get(discovery_errors, State)) of
+        [] ->
+            State;
+        Labels ->
+            io:format(
+                standard_error,
+                "Resources unavailable: ~ts. Continuing with available tools; "
+                "use status for details, then reset and retry.~n",
+                [lists:join(", ", Labels)]),
             State
     end.
 
@@ -309,23 +549,39 @@ apply_resource({endpoint_error, Label, Reason}, State) ->
     add_discovery_error(Label, Reason, State).
 
 add_discovery_error(Label, Reason, State) ->
-    State#{
+    rebuild_prompt(State#{
         discovery_pending => decrement_pending(State),
         discovery_errors => [{Label, Reason} |
             maps:get(discovery_errors, State)]
-    }.
+    }).
 
 decrement_pending(State) ->
     max(0, maps:get(discovery_pending, State) - 1).
 
 rebuild_prompt(State) ->
     Location = maps:get(location_context, State),
-    Prompt = case maps:get(weather, State) of
+    Base = case maps:get(weather, State) of
         true -> moirai_weather:system_prompt(?BASE_PROMPT, Location);
         false when Location =:= <<>> -> ?BASE_PROMPT;
         false -> <<?BASE_PROMPT/binary, "\n\n", Location/binary>>
     end,
-    State#{system_prompt => Prompt}.
+    State#{system_prompt => resource_prompt(
+        Base, maps:get(discovery_errors, State))}.
+
+resource_prompt(Base, Errors) ->
+    case resource_labels(Errors) of
+        [] ->
+            Base;
+        Labels ->
+            LabelText = iolist_to_binary(lists:join(<<", ">>, Labels)),
+            <<Base/binary, "\n\nExternal resources unavailable in this ",
+              "session: ", LabelText/binary, ". Other tools remain available. ",
+              "Shell status has connection details; reset then retry can ",
+              "reconnect failed resources.">>
+    end.
+
+resource_labels(Errors) ->
+    lists:usort([Label || {Label, _Reason} <- Errors]).
 
 teardown_shell() ->
     State = refresh_state(),
@@ -333,6 +589,7 @@ teardown_shell() ->
         undefined -> ok;
         Agent -> safe_stop(Agent)
     end,
+    %% Discovery clients are supervised, so the shell owns their teardown.
     lists:foreach(fun safe_stop_client/1, maps:get(clients, State)),
     lists:foreach(fun(Pid) -> exit(Pid, shutdown) end,
         maps:get(workers, State)),
@@ -377,21 +634,44 @@ wait_until_ready_loop(Pid, Deadline) ->
             ok;
         #{state := failed, last_error := Error} ->
             {error, {client_failed, Error}};
-        _ ->
-            case erlang:monotonic_time(millisecond) >= Deadline of
-                true -> {error, timeout};
-                false ->
-                    timer:sleep(250),
-                    wait_until_ready_loop(Pid, Deadline)
-            end
+        #{state := reconnecting, last_error := Error} ->
+            {error, {client_unavailable, Error}};
+        #{state := connecting} ->
+            wait_until_ready_again(Pid, Deadline);
+        #{state := initialising} ->
+            wait_until_ready_again(Pid, Deadline)
     end.
 
-build_config(Model, Tools, Verbose, SystemPrompt, FirstPrompt) ->
+wait_until_ready_again(Pid, Deadline) ->
+    case erlang:monotonic_time(millisecond) >= Deadline of
+        true ->
+            {error, timeout};
+        false ->
+            timer:sleep(250),
+            wait_until_ready_loop(Pid, Deadline)
+    end.
+
+preflight(#{name := Name, provider := Provider, options := Options}, Model) ->
+    lachesis:profile(#{
+        name => Name,
+        provider => Provider,
+        model => Model,
+        options => Options#{max_tokens => ?MAX_TOKENS}
+    }).
+
+build_config(Profile, Tools, Telemetry, SystemPrompt, FirstPrompt) ->
+    ProviderRoute = lachesis:profile_provider(Profile),
+    Model = lachesis:profile_model(Profile),
+    Options = lachesis:profile_options(Profile),
     Base = #{
         llm => #{
+            orchestrator => lachesis,
             model => Model,
-            temperature => 0.0,
-            opts => #{timeout => ?LLM_TIMEOUT_MS}
+            %% Klotho forwards provider-specific generation options through llm.opts.
+            opts => Options#{
+                timeout => ?LLM_TIMEOUT_MS,
+                provider => ProviderRoute
+            }
         },
         tools => Tools,
         system_messages => [SystemPrompt],
@@ -401,14 +681,20 @@ build_config(Model, Tools, Verbose, SystemPrompt, FirstPrompt) ->
         max_wall_clock_ms => ?MAX_WALL_CLOCK_MS,
         tool_timeout_ms => ?TOOL_TIMEOUT_MS
     },
-    case Verbose of
+    case Telemetry of
         true -> Base#{telemetry => fun log_event/1};
-        false -> Base
+        false -> Base;
+        Callback when is_function(Callback, 1) ->
+            Base#{telemetry => Callback}
     end.
 
+log_event({llm_response, Metadata}) ->
+    io:format(
+        "  [llm response] request_id=~tp model=~tp tokens=~B/~B~n",
+        [maps:get(request_id, Metadata), maps:get(model, Metadata),
+         maps:get(input_tokens, Metadata), maps:get(output_tokens, Metadata)]);
 log_event({tool_calls, Step, Turn, Calls}) ->
-    Names = [maps:get(<<"name">>,
-        maps:get(<<"function">>, Call, #{}), <<"??">>) || Call <- Calls],
+    Names = [erl_llm:tool_call_name(Call) || Call <- Calls],
     io:format("  [turn ~B/step ~B] ~ts~n",
         [Turn, Step, lists:join(", ", Names)]);
 log_event({step_complete, #klotho_step{step_number = Step,
@@ -434,6 +720,70 @@ log_event({error, _Reason}) ->
     ok;
 log_event(max_steps_exceeded) ->
     ok.
+
+default_preset() ->
+    case env("MOIRAI_PRESET", undefined) of
+        undefined -> default_provider_preset();
+        Name -> preset_spec(Name)
+    end.
+
+default_provider_preset() ->
+    preset_for_provider(env("MOIRAI_PROVIDER", "openrouter")).
+
+%% Compose passes absent overrides as empty strings.
+env(Name, Default) ->
+    case os:getenv(Name) of
+        false -> Default;
+        "" -> Default;
+        Value -> Value
+    end.
+
+preset_for_provider("openrouter") -> first_preset_for(openrouter);
+preset_for_provider("anthropic") -> first_preset_for(anthropic);
+preset_for_provider(Value) ->
+    {error, {unknown_preset, {provider, to_binary(Value)}}}.
+
+first_preset_for(Provider) ->
+    case lists:search(
+        fun(#{provider := Candidate}) -> Candidate =:= Provider end,
+        presets()) of
+        {value, Spec} -> {ok, Spec};
+        false -> {error, {unknown_preset, {provider, Provider}}}
+    end.
+
+find_preset(Name) ->
+    case lists:search(
+        fun(#{name := Candidate}) -> Candidate =:= Name end, presets()) of
+        {value, Spec} -> {ok, Spec};
+        false -> {error, {unknown_preset, Name}}
+    end.
+
+preset_names() ->
+    lists:join(", ", [Name || #{name := Name} <- presets()]).
+
+resolved_model(#{provider := Provider, model := Model}) ->
+    {Resolved, _Source} = resolve_model(Provider, Model),
+    Resolved.
+
+resolve_model(Provider, PresetModel) ->
+    Env = provider_model_env(Provider),
+    case env(Env, undefined) of
+        undefined -> {PresetModel, preset};
+        Override -> {to_binary(Override), {environment, to_binary(Env)}}
+    end.
+
+provider_model_env(openrouter) -> "MOIRAI_OPENROUTER_MODEL";
+provider_model_env(anthropic) -> "MOIRAI_ANTHROPIC_MODEL".
+
+-ifdef(TEST).
+default_model(Provider) ->
+    {Model, _Source} =
+        resolve_model(Provider, provider_default_model(Provider)),
+    Model.
+
+provider_default_model(openrouter) -> ?OPENROUTER_MODEL;
+provider_default_model(anthropic) -> ?ANTHROPIC_MODEL.
+-endif.
 
 safe_stop(Pid) ->
     try klotho_agent:stop(Pid)

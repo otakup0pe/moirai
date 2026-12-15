@@ -10,18 +10,22 @@ services:
     working_dir: /app
     volumes:
       - .:/app
+      - checkouts_user:/app/_checkouts
       - build_cache_user:/app/_build
       - rebar3_cache_user:/cache
+    # Merged into the demo run too, since docker-compose.demo.yml is layered
+    # on top of this file rather than replacing it. A preset selecting a
+    # provider whose key is absent fails at preflight, not mid-conversation.
     environment:
       OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      MOIRAI_PRESET: ${MOIRAI_PRESET:-}
+      MOIRAI_PROVIDER: ${MOIRAI_PROVIDER:-}
+      MOIRAI_OPENROUTER_MODEL: ${MOIRAI_OPENROUTER_MODEL:-}
+      MOIRAI_ANTHROPIC_MODEL: ${MOIRAI_ANTHROPIC_MODEL:-}
     command: ["make", "local-test"]
 
 volumes:
+  checkouts_user:
   build_cache_user:
   rebar3_cache_user:
-
-networks:
-  default:
-    ipam:
-      config:
-        - subnet: 10.42.0.32/28

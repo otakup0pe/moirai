@@ -42,7 +42,7 @@ when present.
 
 | Module | Description |
 |--------|-------------|
-| `moirai` | Public agent API, Shellbeam lifecycle, conversation state, and asynchronous MCP discovery |
+| `moirai` | Public agent API, the ordered preset table, Shellbeam lifecycle, conversation state, and asynchronous MCP discovery |
 | `moirai_shell` | Shellbeam commands and human-readable result formatting |
 | `moirai_tools` | Local filesystem tools with traversal and `.gitignore` protection |
 | `moirai_geoip` | Optional approximate-location lookup and prompt context |
@@ -88,6 +88,13 @@ entries are development overrides, not the shipped source of truth.
 5. **Guardrailed gitmcp.io access** -- Only the three public stack
    repositories are queryable. Moirai and Klotho can be added after
    they are public.
+
+6. **Presets, not a provider switch** -- `moirai:presets/0` is an
+   ordered list bundling provider, model, and the generation options
+   that provider accepts. The order and the per-entry notes are part
+   of the teaching: the determinism knob exists on exactly one
+   provider, and Anthropic's `output_config.effort` is a different
+   axis rather than a rename.
 
 ## Conventions
 

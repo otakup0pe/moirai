@@ -13,4 +13,18 @@ init([]) ->
         intensity => 5,
         period => 60
     },
-    {ok, {SupFlags, []}}.
+    Children = [
+        #{
+            id => moirai_telemetry,
+            start => {moirai_telemetry, start_link, []}
+        },
+        #{
+            id => moirai_mcp_sup,
+            start => {moirai_mcp_sup, start_link, []},
+            restart => permanent,
+            shutdown => infinity,
+            type => supervisor,
+            modules => [moirai_mcp_sup]
+        }
+    ],
+    {ok, {SupFlags, Children}}.
