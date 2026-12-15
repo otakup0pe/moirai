@@ -1,6 +1,6 @@
 {application, moirai, [
     {description, "Provider-neutral Erlang/OTP agent harness with MCP tools"},
-    {vsn, "0.2.0"},
+    {vsn, "0.3.0"},
     {registered, [moirai_telemetry]},
     {mod, {moirai_app, []}},
     {applications, [
