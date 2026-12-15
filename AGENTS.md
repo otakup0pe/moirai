@@ -25,7 +25,7 @@ Dialyzer, coverage, Docker Compose validation, and a real PTY/Edlin
 shell smoke test.
 
 rebar3 is not vendored; the Docker image installs the pinned release
-escript. All four git dependencies use exact public release tags.
+escript. Git dependencies use exact public release tags.
 Local `_checkouts/` entries override declared dependencies automatically
 when present.
 
@@ -45,6 +45,7 @@ when present.
 | `moirai` | Public agent API, the ordered preset table, Shellbeam lifecycle, conversation state, and asynchronous MCP discovery |
 | `moirai_shell` | Shellbeam commands and human-readable result formatting |
 | `moirai_tools` | Local filesystem tools with traversal and `.gitignore` protection |
+| `moirai_jev` | Optional native tool for evaluating whether evidence supports a claim |
 | `moirai_geoip` | Optional approximate-location lookup and prompt context |
 | `moirai_weather` | Open-Meteo MCP tool allow-list and weather prompt context |
 | `moirai_mcp_config` | gitmcp.io allow-list for erl_openrouter, erl_mcp, and magicbeam |
@@ -62,6 +63,7 @@ when present.
 
 - `erl_openrouter` -- supervised OpenRouter transport
 - `erl_mcp` -- HTTP streamable MCP client
+- `erl_jev` -- System One client started lazily for the opt-in Jev tool
 - `klotho` -- agent and tool-use loop; private until its public release
 - `magicbeam` -- Shellbeam interactive shell, with Hotbeam and
   Thunderbeam available but disabled by default

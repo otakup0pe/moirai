@@ -13,9 +13,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Klotho runs the same tool loop on either route.
 - Pin the provider-neutral stack to public releases and run the full test
   suite in Docker against `rebar.lock` in CI.
+- Use `erl_mcp` 0.3.1 with Cowboy 2.22.0 and `erl_jev` 0.1.0 with Gun 2.9.0.
 
 ### Added
 
+- Optional native Jev tool for checking whether supplied evidence supports a
+  claim. Enable `jev_evaluate` with `MOIRAI_JEV=1`.
 - **Moirai agent application** -- `moirai` assembles erl_openrouter,
   erl_mcp, Klotho, and Magicbeam into one Erlang/OTP learning artifact.
 - **Interactive Shellbeam demo** -- Colored conversation boundaries,

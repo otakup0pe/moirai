@@ -376,7 +376,7 @@ local_tools(Root) ->
         moirai_tools:list_directory_tool(Root),
         moirai_tools:read_file_tool(Root),
         moirai_tools:llm_telemetry_tool()
-    ].
+    ] ++ moirai_jev:tools().
 
 project_root() ->
     filename:absname(os:getenv("MOIRAI_PROJECT_ROOT", ".")).

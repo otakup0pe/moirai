@@ -6,6 +6,8 @@ services:
     environment:
       OPENROUTER_API_KEY: ""
       ANTHROPIC_API_KEY: ""
+      MOIRAI_JEV: "0"
+      TYPESAFE_API_KEY: ""
       MOIRAI_PRESET: ""
       MOIRAI_PROVIDER: ""
       MOIRAI_OPENROUTER_MODEL: ""
