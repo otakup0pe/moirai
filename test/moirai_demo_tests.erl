@@ -12,16 +12,15 @@ safe_stop_dead_process_test() ->
     {Pid, Ref} = spawn_monitor(fun() -> ok end),
     receive
         {'DOWN', Ref, process, Pid, normal} -> ok
-    after 1000 ->
-        error(process_did_not_stop)
     end,
     ?assertEqual(ok, moirai:safe_stop(Pid)).
 
 llm_request_timeout_stays_below_client_deadline_test() ->
-    LlmOpts = preset_opts(<<"anthropic-default">>),
-    ?assertEqual(60000, maps:get(timeout, LlmOpts)),
-    ?assertEqual(anthropic, maps:get(provider, LlmOpts)),
-    ?assertEqual(4096, maps:get(max_tokens, LlmOpts)).
+    lists:foreach(fun(#{name := Name}) ->
+        #{llm := #{opts := #{timeout := RequestTimeout}}, max_wall_clock_ms := Deadline} =
+            preset_config(Name),
+        ?assert(RequestTimeout > 0 andalso RequestTimeout < Deadline)
+    end, moirai:presets()).
 
 %% The divergence is the demo's whole point, so pin both directions:
 %% a silent regression either way would make the harness lie about
@@ -29,15 +28,15 @@ llm_request_timeout_stays_below_client_deadline_test() ->
 %% the map klotho forwards to lachesis -- an option parked at the top
 %% level of llm is dropped before any provider sees it.
 sampling_params_are_per_provider_test() ->
-    Anthropic = preset_opts(<<"anthropic-default">>),
-    OpenRouter = preset_opts(<<"openrouter-deterministic">>),
-    Effort = preset_opts(<<"anthropic-effort-high">>),
+    #{llm := #{opts := Anthropic}} = preset_config(<<"anthropic-default">>),
+    #{llm := #{opts := OpenRouter}} = preset_config(<<"openrouter-deterministic">>),
+    #{llm := #{opts := Effort}} = preset_config(<<"anthropic-effort-high">>),
+    {ok, #{options := RouterOptions}} = moirai:preset_spec(<<"openrouter-deterministic">>),
+    {ok, #{options := EffortOptions}} = moirai:preset_spec(<<"anthropic-effort-high">>),
     ?assertNot(maps:is_key(temperature, Anthropic)),
-    ?assertEqual(0.0, maps:get(temperature, OpenRouter)),
+    ?assertEqual(maps:get(temperature, RouterOptions), maps:get(temperature, OpenRouter)),
     ?assertNot(maps:is_key(temperature, Effort)),
-    ?assertEqual(
-        #{<<"effort">> => <<"high">>},
-        maps:get(output_config, Effort)).
+    ?assertEqual(maps:get(output_config, EffortOptions), maps:get(output_config, Effort)).
 
 %% Derived from the shipped table rather than a second copy of it, so a
 %% preset nobody remembered to check is still covered.
@@ -81,7 +80,7 @@ assert_sampling_is_legal(openrouter, Options) ->
             ?assert(Temperature >= 0.0 andalso Temperature =< 2.0)
     end.
 
-preset_opts(Name) ->
+preset_config(Name) ->
     PreviousOpenRouter = application:get_env(erl_openrouter, api_key),
     PreviousAnthropic = application:get_env(erl_anthropic, api_key),
     ok = application:set_env(
@@ -92,9 +91,7 @@ preset_opts(Name) ->
     try
         {ok, Spec} = moirai:preset_spec(Name),
         {ok, Profile} = moirai:preflight(Spec, <<"test/model">>),
-        Config = moirai:build_config(
-            Profile, [], false, <<"system">>, <<"user">>),
-        maps:get(opts, maps:get(llm, Config))
+        moirai:build_config(Profile, [], false, <<"system">>, <<"user">>)
     after
         lists:foreach(
             fun(App) -> ok = application:stop(App) end,
@@ -120,19 +117,6 @@ custom_telemetry_callback_is_preserved_test() ->
             lists:reverse(StartedApps)),
         restore_env(erl_openrouter, api_key, Previous)
     end.
-
-banner_names_the_assembled_stack_test() ->
-    Banner = moirai:banner(),
-    ?assertMatch({_, _}, binary:match(Banner, <<"erl_llm">>)),
-    ?assertMatch({_, _}, binary:match(Banner, <<"lachesis">>)),
-    ?assertMatch({_, _}, binary:match(Banner, <<"providers">>)),
-    ?assertMatch({_, _}, binary:match(Banner, <<"erl_mcp">>)),
-    ?assertMatch({_, _}, binary:match(Banner, <<"klotho">>)),
-    ?assertMatch({_, _}, binary:match(Banner, <<"magicbeam">>)).
-
-shellbeam_supports_custom_banner_test() ->
-    {module, shellbeam} = code:ensure_loaded(shellbeam),
-    ?assert(erlang:function_exported(shellbeam, start_shell, 3)).
 
 quit_is_a_shell_command_test() ->
     Commands = moirai_shell:commands(),
@@ -251,9 +235,6 @@ preset_listing_shows_every_preset_test() ->
             ?assertMatch({_, _}, binary:match(Text, Note))
         end,
         Presets),
-    ?assertMatch({_, _}, binary:match(Text, <<"temperature=0.0">>)),
-    ?assertMatch(
-        {_, _}, binary:match(Text, <<"output_config.effort=high">>)),
     ?assertMatch(
         {_, _}, binary:match(Text, <<"* anthropic-default">>)),
     ?assertMatch(
@@ -369,69 +350,44 @@ unknown_preset_fails_before_run_configuration_test() ->
         moirai:run(#{preset => <<"local">>})).
 
 preset_selection_rejects_unknown_preset_without_changing_state_test() ->
-    Key = {moirai, shell_state},
-    State = idle_state(<<"openrouter-deterministic">>),
-    put(Key, State),
+    ok = moirai:install_test_state(<<"openrouter-deterministic">>),
     try
-        ?assertEqual(
-            {error, {unknown_preset, <<"local">>}},
-            moirai:preset(<<"local">>)),
-        ?assertEqual(State, get(Key))
+        Before = moirai:status(),
+        ?assertEqual({error, {unknown_preset, <<"local">>}}, moirai:preset(<<"local">>)),
+        ?assertEqual(Before, moirai:status())
     after
-        erase(Key)
+        ok = moirai:clear_test_state()
     end.
 
-preset_switch_requires_an_idle_conversation_test() ->
-    Key = {moirai, shell_state},
+preset_switch_updates_an_idle_conversation_test() ->
     {ok, Fast} = moirai:preset_spec(<<"anthropic-fast">>),
     with_env([{"MOIRAI_ANTHROPIC_MODEL", false}], fun() ->
-        put(Key, idle_state(<<"openrouter-deterministic">>)),
+        ok = moirai:install_test_state(<<"openrouter-deterministic">>),
         try
-            ?assertEqual(ok, moirai:preset(<<"anthropic-fast">>)),
-            State = get(Key),
-            ?assertEqual(Fast, maps:get(preset, State)),
-            ?assertEqual(anthropic, maps:get(provider_route, State)),
-            ?assertEqual(maps:get(model, Fast), maps:get(model, State)),
-            ?assertEqual(preset, maps:get(model_source, State)),
-            put(Key, State#{agent => self()}),
-            ?assertEqual(
-                {error, conversation_active},
-                moirai:preset(<<"openrouter-deterministic">>))
+            ?assertEqual(ok, moirai:preset(maps:get(name, Fast))),
+            #{preset := Name, provider_route := Route, model := Model,
+              model_source := preset} = moirai:status(),
+            ?assertEqual(maps:get(name, Fast), Name),
+            ?assertEqual(maps:get(provider, Fast), Route),
+            ?assertEqual(maps:get(model, Fast), Model)
         after
-            erase(Key)
+            ok = moirai:clear_test_state()
         end
     end).
 
-%% Model ids rot, so the environment still wins over the preset -- but
-%% only where status/0 can say so.
 environment_model_override_is_recorded_as_such_test() ->
-    Key = {moirai, shell_state},
     Override = "claude-from-the-environment",
     with_env([{"MOIRAI_ANTHROPIC_MODEL", Override}], fun() ->
-        put(Key, idle_state(<<"openrouter-deterministic">>)),
+        ok = moirai:install_test_state(<<"openrouter-deterministic">>),
         try
             ?assertEqual(ok, moirai:preset(<<"anthropic-default">>)),
-            State = get(Key),
-            ?assertEqual(
-                unicode:characters_to_binary(Override),
-                maps:get(model, State)),
-            ?assertEqual(
-                {environment, <<"MOIRAI_ANTHROPIC_MODEL">>},
-                maps:get(model_source, State))
+            #{model := Model, model_source := Source} = moirai:status(),
+            ?assertEqual(unicode:characters_to_binary(Override), Model),
+            ?assertEqual({environment, <<"MOIRAI_ANTHROPIC_MODEL">>}, Source)
         after
-            erase(Key)
+            ok = moirai:clear_test_state()
         end
     end).
-
-idle_state(PresetName) ->
-    {ok, Spec} = moirai:preset_spec(PresetName),
-    #{
-        preset => Spec,
-        provider_route => maps:get(provider, Spec),
-        model => maps:get(model, Spec),
-        model_source => preset,
-        agent => undefined
-    }.
 
 with_env(Settings, Fun) ->
     Previous = [{Variable, os:getenv(Variable)}

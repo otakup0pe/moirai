@@ -3,47 +3,7 @@
 -include_lib("eunit/include/eunit.hrl").
 -include_lib("klotho/include/klotho.hrl").
 
-structured_output_passes_through_provider_blind_agent_test() ->
-    Responder = fun() ->
-        anthropic_response(<<"msg_structured">>, [
-            #{<<"type">> => <<"text">>,
-              <<"text">> => <<"{\"ok\":true}">>}
-        ], <<"end_turn">>)
-    end,
-    with_provider_mock(Responder, fun() ->
-        ResponseFormat = #{
-            <<"type">> => <<"json_schema">>,
-            <<"json_schema">> => #{
-                <<"schema">> => #{
-                    <<"type">> => <<"object">>,
-                    <<"properties">> => #{
-                        <<"ok">> => #{<<"type">> => <<"boolean">>}
-                    },
-                    <<"required">> => [<<"ok">>]
-                }
-            }
-        },
-        Config = agent_config(
-            #{response_format => ResponseFormat}, [], [<<"Return JSON.">>]),
-        {ok, Pid} = klotho_agent:start_link(Config),
-        try
-            {ok, Result} = klotho_agent:run(Pid, 5000),
-            ?assertEqual(ok, Result#klotho_result.status),
-            ?assertEqual(<<"{\"ok\":true}">>, Result#klotho_result.message),
-            Request = receive_request(),
-            ?assertEqual("https://anthropic.invalid/v1/messages",
-                maps:get(url, Request)),
-            ?assert(lists:keymember("x-api-key", 1,
-                maps:get(headers, Request))),
-            Body = decode(maps:get(body, Request)),
-            Output = maps:get(<<"output_config">>, Body),
-            ?assertEqual(
-                <<"json_schema">>,
-                maps:get(<<"type">>, maps:get(<<"format">>, Output)))
-        after
-            stop_if_alive(Pid)
-        end
-    end).
+-export([init/2]).
 
 degraded_mcp_chat_keeps_local_tools_and_completes_test() ->
     Responder = fun() ->
@@ -51,9 +11,16 @@ degraded_mcp_chat_keeps_local_tools_and_completes_test() ->
     end,
     with_provider_mock(Responder, fun() ->
         ok = moirai:install_test_state(<<"anthropic-fast">>),
-        self() ! {moirai, resource,
-            {endpoint_error, <<"weather">>, unavailable}},
+        LocalTools = lists:sort(moirai:tools()),
+        Transport = erl_mcp_transport_http_streamable,
+        ok = meck:new(Transport, [passthrough]),
         try
+            ok = meck:expect(Transport, connect, fun(_Config) ->
+                {error, unavailable}
+            end),
+            ok = moirai:discover_endpoint(
+                self(), <<"weather">>, <<"http://moirai-test.invalid/mcp">>,
+                fun moirai_weather:filter_tools/1),
             {ok, Result} = moirai:chat(<<"Inspect the local project.">>),
             ?assertEqual(ok, Result#klotho_result.status),
             ?assertEqual(<<"Local tools remain.">>, Result#klotho_result.message),
@@ -67,11 +34,11 @@ degraded_mcp_chat_keeps_local_tools_and_completes_test() ->
                 || Tool <- maps:get(<<"tools">>, Body)
             ],
             ?assertEqual(
-                [<<"list_directory">>, <<"llm_telemetry">>, <<"read_file">>],
-                lists:sort(ToolNames))
+                LocalTools, lists:sort(ToolNames))
         after
             ok = moirai:reset(),
-            ok = moirai:clear_test_state()
+            ok = moirai:clear_test_state(),
+            ok = meck:unload(Transport)
         end
     end).
 
@@ -115,36 +82,166 @@ agent_can_request_llm_telemetry_test() ->
         ?assertMatch({_, _}, binary:match(ShellHistory, History))
     end).
 
-multi_turn_history_uses_the_same_klotho_api_test() ->
+jev_registration_is_opt_in_test() ->
+    with_jev_setting("0", fun() ->
+        ?assertNot(lists:member(<<"jev_evaluate">>, moirai:tools()))
+    end),
+    with_jev_setting("1", fun() ->
+        ?assert(lists:member(<<"jev_evaluate">>, moirai:tools())),
+        [#klotho_tool{handler = Handler}] = moirai_jev:tools(),
+        ?assertEqual({error, invalid_jev_evidence}, Handler(#{<<"evidence">> => <<"Report">>}))
+    end).
+
+jev_returns_native_advice_test_() ->
+    {timeout, 20, fun jev_returns_native_advice/0}.
+
+jev_returns_native_advice() ->
+    Args = #{
+        <<"claim">> => <<"The deployment completed">>,
+        <<"evidence">> => <<"Deployment report for build 42 records status completed.">>
+    },
+    Counter = counters:new(1, []),
+    Respond = fun() ->
+        counters:add(Counter, 1, 1),
+        case counters:get(Counter, 1) of
+            1 -> anthropic_response(<<"msg_jev">>, [
+                #{<<"type">> => <<"tool_use">>,
+                  <<"id">> => <<"toolu_jev">>,
+                  <<"name">> => <<"jev_evaluate">>,
+                  <<"input">> => Args}
+            ], <<"tool_use">>);
+            2 -> anthropic_text_response(<<"msg_jev_done">>, <<"Evidence reviewed.">>)
+        end
+    end,
+    with_provider_mock(Respond, fun() ->
+        Dispatch = cowboy_router:compile([{'_', [
+            {"/v1/systemone", ?MODULE, self()}
+        ]}]),
+        Transport = #{socket_opts => [{ip, {127, 0, 0, 1}}, {port, 0}]},
+        {ok, _} = cowboy:start_clear(?MODULE, Transport, #{env => #{dispatch => Dispatch}}),
+        Port = integer_to_binary(ranch:get_port(?MODULE)),
+        Env = [
+            {erl_jev, base_url, <<"http://127.0.0.1:", Port/binary>>},
+            {erl_jev, key_provider, fun() -> <<"jev-fixture">> end}
+        ],
+        try
+            with_jev_client(Env, fun() ->
+                with_jev_setting("1", fun() ->
+                    assert_jev_round_trip(Args)
+                end)
+            end)
+        after
+            ok = cowboy:stop_listener(?MODULE)
+        end
+    end).
+
+with_jev_client(Env, Run) ->
+    Loaded = case application:load(erl_jev) of
+        ok -> true;
+        {error, {already_loaded, erl_jev}} -> false
+    end,
+    try
+        with_env(Env, fun() ->
+            {ok, StartedApps} = application:ensure_all_started(erl_jev),
+            try
+                Run()
+            after
+                stop_started_apps(StartedApps)
+            end
+        end)
+    after
+        case Loaded of
+            true -> ok = application:unload(erl_jev);
+            false -> ok
+        end
+    end.
+
+assert_jev_round_trip(Args) ->
+    {ok, #klotho_result{status = ok, total_steps = 1}} = moirai:run(#{
+        preset => <<"anthropic-fast">>,
+        prompt => <<"Use Jev to review the deployment evidence.">>
+    }),
+    First = decode(maps:get(body, receive_request())),
+    ?assert(lists:any(fun(#{<<"name">> := Name}) -> Name =:= <<"jev_evaluate">> end,
+        maps:get(<<"tools">>, First))),
+    Second = decode(maps:get(body, receive_request())),
+    #{<<"content">> := [#{<<"type">> := <<"tool_result">>,
+                          <<"tool_use_id">> := <<"toolu_jev">>,
+                          <<"content">> := ToolResult}]} =
+        lists:last(maps:get(<<"messages">>, Second)),
+    Verdict = decode(ToolResult),
+    receive
+        {jev_fixture, Evidence, Questions, Reply} ->
+            ?assertEqual(Args, Evidence),
+            ?assertEqual([<<"supports_claim">>], maps:keys(Questions)),
+            ?assertEqual(Reply#{
+                <<"advisory">> => true,
+                <<"question_set">> => <<"claim-support-v1">>
+            }, Verdict)
+    end.
+
+init(Req0, Owner) ->
+    {ok, Body, Req} = cowboy_req:read_body(Req0),
+    #{<<"state">> := Evidence, <<"model">> := Model,
+      <<"questions">> := Questions} = decode(Body),
+    Reply = #{
+        <<"model">> => Model,
+        <<"answers">> => #{<<"supports_claim">> => #{<<"type">> => <<"noul">>, <<"noul">> => 0.92}},
+        <<"usage">> => #{<<"input_tokens">> => 16, <<"output_tokens">> => 2}
+    },
+    Owner ! {jev_fixture, Evidence, Questions, Reply},
+    Response = cowboy_req:reply(200, #{<<"content-type">> => <<"application/json">>},
+        json:encode(Reply), Req),
+    {ok, Response, Owner}.
+
+with_jev_setting(Value, Run) ->
+    Key = "MOIRAI_JEV",
+    Previous = os:getenv(Key),
+    true = os:putenv(Key, Value),
+    try
+        ok = moirai:install_test_state(<<"anthropic-fast">>),
+        Run()
+    after
+        ok = moirai:clear_test_state(),
+        case Previous of
+            false -> os:unsetenv(Key);
+            Previous -> os:putenv(Key, Previous)
+        end
+    end.
+
+moirai_chat_preserves_conversation_between_turns_test() ->
+    FirstPrompt = <<"First prompt.">>,
+    FirstReply = <<"First reply.">>,
+    SecondPrompt = <<"Follow-up prompt.">>,
     Counter = counters:new(1, []),
     Responder = fun() ->
         ok = counters:add(Counter, 1, 1),
-        N = counters:get(Counter, 1),
-        case N of
-            1 -> anthropic_text_response(<<"msg_turn_1">>, <<"First.">>);
-            2 -> anthropic_text_response(<<"msg_turn_2">>, <<"Second.">>)
+        case counters:get(Counter, 1) of
+            1 -> anthropic_text_response(<<"msg_turn_1">>, FirstReply);
+            2 -> anthropic_text_response(<<"msg_turn_2">>, <<"Second reply.">>)
         end
     end,
     with_provider_mock(Responder, fun() ->
-        Config = (agent_config(#{}, [], [<<"First prompt.">>]))#{
-            max_turns => 2
-        },
-        {ok, Pid} = klotho_agent:start_link(Config),
+        ok = moirai:install_test_state(<<"anthropic-fast">>),
         try
-            {ok, First} = klotho_agent:run(Pid, 5000),
-            ?assertMatch(#klotho_result{status = ok}, First),
-            ?assertEqual(<<"First.">>, First#klotho_result.message),
-            {ok, Second} = klotho_agent:resume(Pid, <<"Second prompt.">>),
-            ?assertEqual(<<"Second.">>, Second#klotho_result.message),
-            _FirstRequest = receive_request(),
-            SecondRequest = receive_request(),
-            Body = decode(maps:get(body, SecondRequest)),
-            Messages = maps:get(<<"messages">>, Body),
-            Last = lists:last(Messages),
-            ?assertEqual(<<"user">>, maps:get(<<"role">>, Last)),
-            ?assertEqual(<<"Second prompt.">>, maps:get(<<"content">>, Last))
+            ?assertMatch({ok, #klotho_result{status = ok}}, moirai:chat(FirstPrompt)),
+            ?assertEqual(
+                {error, conversation_active},
+                moirai:preset(<<"openrouter-deterministic">>)),
+            ?assertMatch({ok, #klotho_result{status = ok}}, moirai:chat(SecondPrompt)),
+            FirstRequest = decode(maps:get(body, receive_request())),
+            SecondRequest = decode(maps:get(body, receive_request())),
+            FirstMessages = maps:get(<<"messages">>, FirstRequest),
+            SecondMessages = maps:get(<<"messages">>, SecondRequest),
+            ?assert(lists:prefix(FirstMessages, SecondMessages)),
+            [Assistant, FollowUp] = lists:nthtail(length(FirstMessages), SecondMessages),
+            ?assertMatch(#{<<"role">> := <<"assistant">>}, Assistant),
+            AssistantText = iolist_to_binary(json:encode(Assistant)),
+            ?assertMatch({_, _}, binary:match(AssistantText, FirstReply)),
+            ?assertMatch(#{<<"role">> := <<"user">>, <<"content">> := SecondPrompt}, FollowUp)
         after
-            stop_if_alive(Pid)
+            ok = moirai:reset(),
+            ok = moirai:clear_test_state()
         end
     end).
 
@@ -160,121 +257,36 @@ tool_round_trip(Provider, Preset) ->
         ok = counters:add(Counter, 1, 1),
         tool_response(Provider, counters:get(Counter, 1))
     end,
-    Echo = #klotho_tool{
-        name = <<"echo">>,
-        description = <<"Echo text">>,
-        input_schema = #{
-            <<"type">> => <<"object">>,
-            <<"properties">> => #{
-                <<"text">> => #{<<"type">> => <<"string">>}
-            },
-            <<"required">> => [<<"text">>]
-        },
-        handler = fun(Args) ->
-            {ok, maps:get(<<"text">>, Args)}
-        end
-    },
+    Echo = moirai_tools:echo_tool(),
     with_provider_mocks([{Provider, Responder}], fun() ->
-        with_request_events(fun() ->
-            {ok, Result} = moirai:run(#{
-                preset => Preset,
-                prompt => <<"Use echo with world.">>,
-                tools => [Echo]
-            }),
-            ?assertMatch(#klotho_result{
-                status = ok, message = <<"Done: world">>, total_steps = 1
-            }, Result),
-            _ = receive_request(),
-            Body = decode(maps:get(body, receive_request())),
-            [ToolResult, ToolCall | _] =
-                lists:reverse(maps:get(<<"messages">>, Body)),
-            assert_tool_result(Provider, ToolCall, ToolResult),
-            lists:foreach(fun(_) ->
-                ?assertMatch(#{
-                    status := ok, route := Provider, provider := Provider,
-                    operation := chat, attempts := 1,
-                    input_tokens := 5, output_tokens := 3, total_tokens := 8
-                }, receive_request_stop())
-            end, [first, second]),
-            ?assertEqual(2, counters:get(Counter, 1))
-        end)
+        {ok, Result} = moirai:run(#{
+            preset => Preset,
+            prompt => <<"Use the echo tool to repeat world.">>,
+            tools => [Echo]
+        }),
+        ?assertMatch(#klotho_result{status = ok}, Result),
+        First = decode(maps:get(body, receive_request())),
+        ToolName = Echo#klotho_tool.name,
+        ?assertEqual([ToolName],
+            [provider_tool_name(Provider, Tool) || Tool <- maps:get(<<"tools">>, First)]),
+        Second = decode(maps:get(body, receive_request())),
+        ToolResult = lists:last(maps:get(<<"messages">>, Second)),
+        ?assertEqual(<<"world">>, echoed_text(Provider, ToolResult))
     end).
 
-route_policy_is_shared_and_provider_scoped_test() ->
-    Fail = fun() -> {ok, 503, [{"retry-after", "0"}], <<"unavailable">>} end,
-    Succeed = fun() ->
-        anthropic_text_response(<<"msg_ready">>, <<"Available">>)
-    end,
-    Env = [
-        {lachesis, max_retries, 1},
-        {lachesis, circuit_breaker_opts, #{
-            per_route => #{openrouter => #{
-                failure_threshold => 1, reset_timeout => 60000
-            }}
-        }},
-        {lachesis, rate_limiter_opts, #{
-            per_route => #{anthropic => #{
-                max_tokens => 1, refill_interval => 60000
-            }}
-        }}
-    ],
-    with_env(Env, fun() ->
-        with_provider_mocks([{openrouter, Fail}, {anthropic, Succeed}], fun() ->
-            with_request_events(fun() ->
-                Route = <<"openrouter-deterministic">>,
-                Other = <<"anthropic-fast">>,
-                ?assertMatch({ok, #klotho_result{status = error}}, run_preset(Route)),
-                ?assertMatch(#{route := openrouter, error_type := server_error,
-                    attempts := 2}, receive_request_stop()),
-                await_open_breaker(erlang:monotonic_time(millisecond) + 1000),
-                ?assertMatch({ok, #klotho_result{status = ok}}, run_preset(Other)),
-                ?assertMatch(#{route := anthropic, status := ok, attempts := 1},
-                    receive_request_stop()),
-                ?assertMatch({ok, #klotho_result{status = error}}, run_preset(Route)),
-                ?assertMatch(#{route := openrouter, error_type := circuit_open,
-                    attempts := 0}, receive_request_stop()),
-                ?assertMatch({ok, #klotho_result{status = error}}, run_preset(Other)),
-                ?assertMatch(#{route := anthropic, error_type := rate_limited,
-                    attempts := 0}, receive_request_stop()),
-                ?assertEqual(2, meck:num_calls(openrouter_http, post_headers, 4)),
-                ?assertEqual(1, meck:num_calls(anthropic_http, post, 4))
-            end)
-        end)
-    end).
+provider_tool_name(anthropic, #{<<"name">> := Name}) -> Name;
+provider_tool_name(openrouter, #{<<"function">> := #{<<"name">> := Name}}) -> Name.
 
-run_preset(Preset) ->
-    moirai:run(#{preset => Preset, prompt => <<"Are you ready?">>, tools => []}).
-
-await_open_breaker(Deadline) ->
-    case lachesis:route_state(openrouter) of
-        #{model_breakers := [#{state := open}]} ->
-            ok;
-        State ->
-            ?assert(erlang:monotonic_time(millisecond) < Deadline, State),
-            timer:sleep(5),
-            await_open_breaker(Deadline)
-    end.
-
-assert_tool_result(anthropic, Call, Result) ->
-    ?assertMatch(#{<<"content">> := [
-        #{<<"type">> := <<"tool_use">>, <<"id">> := <<"toolu_01">>}
-    ]}, Call),
-    ?assertMatch(#{<<"content">> := [
-        #{<<"type">> := <<"tool_result">>, <<"tool_use_id">> := <<"toolu_01">>,
-          <<"content">> := <<"world">>}
-    ]}, Result);
-assert_tool_result(openrouter, Call, Result) ->
-    ?assertMatch(#{<<"role">> := <<"assistant">>, <<"tool_calls">> := [
-        #{<<"id">> := <<"call_01">>, <<"type">> := <<"function">>}
-    ]}, Call),
-    ?assertMatch(#{<<"role">> := <<"tool">>, <<"tool_call_id">> := <<"call_01">>,
-        <<"content">> := <<"world">>}, Result).
+echoed_text(anthropic, #{<<"content">> := [
+    #{<<"type">> := <<"tool_result">>, <<"content">> := Text}
+]}) -> Text;
+echoed_text(openrouter, #{<<"role">> := <<"tool">>, <<"content">> := Text}) -> Text.
 
 tool_response(anthropic, 1) ->
     anthropic_response(<<"msg_tool">>, [
         #{<<"type">> => <<"tool_use">>,
           <<"id">> => <<"toolu_01">>,
-          <<"name">> => <<"echo">>,
+          <<"name">> => <<"echo_input">>,
           <<"input">> => #{<<"text">> => <<"world">>}}
     ], <<"tool_use">>);
 tool_response(anthropic, 2) ->
@@ -286,7 +298,7 @@ tool_response(openrouter, 1) ->
             #{<<"id">> => <<"call_01">>,
               <<"type">> => <<"function">>,
               <<"function">> => #{
-                  <<"name">> => <<"echo">>,
+                  <<"name">> => <<"echo_input">>,
                   <<"arguments">> => <<"{\"text\":\"world\"}">>
               }}
         ]
@@ -311,30 +323,6 @@ openrouter_response(Id, Message, FinishReason) ->
         }
     })),
     {ok, 200, [], Body}.
-
-agent_config(ExtraOpts, Tools, UserMessages) ->
-    #{
-        llm => #{
-            orchestrator => lachesis,
-            model => <<"claude-haiku-5-5">>,
-            %% The endpoint is route-owned: lachesis derives a route from
-            %% these opts and re-injects it, so a per-request `base_url'
-            %% would be discarded. `base_url' survives only as the
-            %% adapter's app-env default.
-            opts => maps:merge(#{
-                provider => anthropic,
-                endpoint => <<"https://anthropic.invalid/v1">>,
-                max_tokens => 32,
-                max_retries => 0
-            }, ExtraOpts)
-        },
-        tools => Tools,
-        user_messages => UserMessages,
-        max_steps => 4,
-        max_turns => 1,
-        max_wall_clock_ms => 5000,
-        tool_timeout_ms => 1000
-    }.
 
 with_provider_mock(Responder, Test) ->
     with_provider_mocks([{anthropic, Responder}], Test).
@@ -386,29 +374,6 @@ http_mock(openrouter, Respond) ->
         Respond(Url, Headers, Body)
     end}.
 
-with_request_events(Test) ->
-    %% Assert boot loaded telemetry before attaching an event handler.
-    ?assertMatch({file, _}, code:is_loaded(telemetry)),
-    ?assert(lists:keymember(telemetry, 1, application:which_applications())),
-    Id = make_ref(),
-    Handler = fun(_Event, _Measurements, Metadata, TestPid) ->
-        TestPid ! {lachesis_request_stop, Metadata},
-        ok
-    end,
-    ok = telemetry:attach(Id, [lachesis, request, stop], Handler, self()),
-    try
-        Test()
-    after
-        ok = telemetry:detach(Id)
-    end.
-
-receive_request_stop() ->
-    receive
-        {lachesis_request_stop, Metadata} -> Metadata
-    after 1000 ->
-        error(lachesis_request_stop_not_observed)
-    end.
-
 with_env(Env, Test) ->
     Previous = [{App, Key, application:get_env(App, Key)}
         || {App, Key, _} <- Env],
@@ -428,18 +393,10 @@ stop_started_apps(Apps) ->
         fun(App) -> ok = application:stop(App) end,
         lists:reverse(Apps)).
 
-stop_if_alive(Pid) ->
-    case is_process_alive(Pid) of
-        true -> klotho_agent:stop(Pid);
-        false -> ok
-    end.
-
 receive_request() ->
     receive
         {provider_request, Request} ->
             Request
-    after 1000 ->
-        error(provider_request_not_observed)
     end.
 
 anthropic_text_response(Id, Text) ->

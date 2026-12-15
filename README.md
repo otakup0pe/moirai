@@ -53,6 +53,19 @@ repository list is defined in [`moirai_mcp_config.erl`](src/moirai_mcp_config.er
 The first prompt waits up to the discovery deadline. If a resource fails, the shell
 reports it and the agent continues with the tools it has.
 
+## Native Jev demo
+
+Set `TYPESAFE_API_KEY` alongside the key for your chat provider. Run
+`MOIRAI_JEV=1 make demo`, then enter `tools` to see `jev_evaluate`.
+
+> Use `jev_evaluate` to check the claim “build 42 deployed successfully”
+> against this evidence: “The deployment report for build 42 says
+> status=completed.” Show the advisory answer, model version, and usage.
+
+Moirai calls `erl_jev` directly with the `claim-support-v1` question set.
+The call sends the claim and evidence to TypeSafe System One and can incur
+usage charges. Use the sample above or evidence you can share.
+
 ## Choose a provider and model
 
 `MOIRAI_PRESET` selects a named preset. In its absence, `MOIRAI_PROVIDER`
@@ -98,10 +111,9 @@ OTP 27+ and rebar3. When Lachesis, the two provider adapters, and Klotho
 are available as sibling checkouts, standard targets use them with the
 published `erl_llm` version. `make test-provider-seam` requires those four
 checkouts. `make test` runs EUnit, runtime smoke, Dialyzer, coverage, Compose
-validation, and the PTY/Edlin demo smoke test. The provider contract tests
-run Moirai's echo-tool flow through both presets using HTTP fixtures. They
-also check Lachesis retry, circuit breaker, rate limiter, and telemetry
-behavior without making provider calls.
+validation, and the PTY/Edlin demo smoke test. HTTP fixtures exercise Moirai's
+tool wiring through both chat providers, including the native Jev round trip.
+The suite also covers conversation continuity and local telemetry.
 
 CI runs `make test-locked`, which runs the same checks against `rebar.lock`
 with fresh Docker volumes and no local checkouts or provider keys. Use

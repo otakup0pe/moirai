@@ -24,14 +24,8 @@ invalid_location_fields_test() ->
     ?assertEqual({error, invalid_response}, moirai_geoip:decode(Body)).
 
 location_context_marks_geoip_as_approximate_test() ->
-    Location = #{
-        city => <<"San Jose">>,
-        region => <<"California">>,
-        country => <<"United States">>,
-        latitude => 37.3393939,
-        longitude => -121.8949553,
-        timezone => <<"America/Los_Angeles">>
-    },
+    {ok, Location} = moirai_geoip:decode(
+        <<"{\"success\":true,\"latitude\":37.3393939,\"longitude\":-121.8949553}">>),
     Context = moirai_geoip:context(Location),
     ?assertMatch({_, _}, binary:match(Context, <<"approximate">>)),
     ?assertMatch({_, _}, binary:match(Context, <<"37.3394">>)),

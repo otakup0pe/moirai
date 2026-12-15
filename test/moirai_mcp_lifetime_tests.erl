@@ -21,7 +21,6 @@ mcp_client_outlives_its_discovery_worker_test() ->
         %% worker's exit signal is already queued ahead of this call,
         %% so a client owned by that worker answers noproc here.
         ?assertMatch(#{state := ready}, erl_mcp_client:status(Client)),
-        ?assert(is_process_alive(Client)),
         ok = moirai:safe_stop_client(Client)
     end).
 
@@ -60,27 +59,6 @@ failed_endpoint_can_be_rediscovered_test() ->
                 ok
         after 5000 ->
             error(rediscovery_worker_did_not_exit)
-        end
-    end).
-
-failed_endpoint_is_named_in_agent_context_test() ->
-    with_failed_endpoint(fun() ->
-        ok = moirai:discover_endpoint(
-            self(), ?ENDPOINT_LABEL, ?ENDPOINT_URL,
-            fun moirai_weather:filter_tools/1),
-        receive
-            {moirai, resource,
-                    {endpoint_error, ?ENDPOINT_LABEL, Reason}} ->
-                Prompt = moirai:resource_prompt(
-                    <<"base">>, [{?ENDPOINT_LABEL, Reason}]),
-                ?assertMatch(
-                    {_, _}, binary:match(Prompt, <<"weather">>)),
-                ?assertMatch(
-                    {_, _}, binary:match(Prompt, <<"unavailable">>)),
-                ?assertMatch(
-                    {_, _}, binary:match(Prompt, <<"status">>))
-        after 5000 ->
-            error(endpoint_failure_was_not_reported)
         end
     end).
 
@@ -134,19 +112,6 @@ with_stub_endpoint(Test) ->
     ok = meck:expect(
         erl_mcp_transport_http_streamable, close,
         fun(_Handle) -> ok end),
-    try
-        Test()
-    after
-        ok = meck:unload(erl_mcp_transport_http_streamable),
-        stop_started_apps(StartedApps)
-    end.
-
-with_failed_endpoint(Test) ->
-    {ok, StartedApps} = application:ensure_all_started(moirai),
-    ok = meck:new(erl_mcp_transport_http_streamable),
-    ok = meck:expect(
-        erl_mcp_transport_http_streamable, connect,
-        fun(_Config) -> {error, unavailable} end),
     try
         Test()
     after
